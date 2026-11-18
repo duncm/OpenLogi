@@ -78,12 +78,12 @@ fn actor(online: bool) -> Actor {
 #[tokio::test]
 async fn a_cancelled_request_leaves_the_keyboard_with_the_peer() {
     for crossed_here in [false, true] {
-        cancelled_request(crossed_here);
+        cancelled_request(crossed_here).await;
     }
 }
 
 /// Take a request back, after a crossing here ended its transfer or before.
-fn cancelled_request(crossed_here: bool) {
+async fn cancelled_request(crossed_here: bool) {
     let mut actor = actor(false);
     let mut request = proto::HandoffRequest {
         transfer_id: 9,
@@ -91,7 +91,7 @@ fn cancelled_request(crossed_here: bool) {
         ..Default::default()
     };
     request.entry.get_or_insert_default().side = proto::Side::Left.into();
-    let answer = actor.handoff_request(PEER, &request).expect("encode");
+    let answer = actor.handoff_request(PEER, &request).await.expect("encode");
     assert_eq!(answer.kind, FrameKind::HandoffAccept);
     let resting = |actor: &Actor| actor.presence.resting_here(&peer(), Instant::now()).count();
     assert_eq!(resting(&actor), 1);
@@ -103,10 +103,13 @@ fn cancelled_request(crossed_here: bool) {
         transfer_id: 9,
         ..Default::default()
     };
-    actor.handle(Event::Notification {
-        peer: PEER,
-        envelope: message_envelope(FrameKind::HandoffCancel, &cancel).expect("encode the cancel"),
-    });
+    actor
+        .handle(Event::Notification {
+            peer: PEER,
+            envelope: message_envelope(FrameKind::HandoffCancel, &cancel)
+                .expect("encode the cancel"),
+        })
+        .await;
     assert_eq!(resting(&actor), 0);
 }
 
@@ -136,21 +139,26 @@ async fn the_end_of_a_transfer_does_not_undo_a_later_release() {
         ..Default::default()
     };
 
-    actor.handle(peer_state(1, &[]));
-    actor.handle(Event::Notification {
-        peer: PEER,
-        envelope: message_envelope(FrameKind::HandoffResult, &result).expect("encode the result"),
-    });
-    actor.handle(peer_state(2, &[0x0b]));
+    actor.handle(peer_state(1, &[])).await;
+    actor
+        .handle(Event::Notification {
+            peer: PEER,
+            envelope: message_envelope(FrameKind::HandoffResult, &result)
+                .expect("encode the result"),
+        })
+        .await;
+    actor.handle(peer_state(2, &[0x0b])).await;
     assert!(
         actor.presence.devices().held().is_empty(),
         "the peer has it"
     );
-    actor.handle(peer_state(3, &[]));
-    actor.handle(Event::Sent {
-        transfer_id: 9,
-        report: SendReport::Finished(result),
-    });
+    actor.handle(peer_state(3, &[])).await;
+    actor
+        .handle(Event::Sent {
+            transfer_id: 9,
+            report: SendReport::Finished(result),
+        })
+        .await;
 
     let devices = actor.presence.devices();
     assert!(devices.iter().all(LocalDevice::is_here));

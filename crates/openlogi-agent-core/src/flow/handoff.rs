@@ -14,12 +14,11 @@
 //! - A cancel disarms the transfer only while no device has arrived. After an
 //!   arrival the moved devices are usable here, so the transfer completes and
 //!   reports what arrived.
-//! - The cursor is placed when the first pointing device arrives, not when
-//!   the whole transfer completes.
+//! - The first pointing arrival commits a prepared cursor position or places
+//!   the cursor on a backend that defers placement.
 //! - A device can take longer than the window. The result goes out when the
-//!   window closes, so neither computer waits, and the ledger watches for the
-//!   late devices until [`LATE_ARRIVAL`]: a late pointing device still places
-//!   the cursor.
+//!   window closes, and the ledger watches for the late devices until
+//!   [`LATE_ARRIVAL`]. A late pointing device can place a deferred cursor.
 //! - Once no pointing device is on its way, a crossing that starts here closes
 //!   the transfer instead of waiting for its other devices.
 //!
@@ -43,9 +42,9 @@ use super::edge::{EdgeCrossing, EdgeSide};
 
 /// How long this receiver watches for arrival after accepting.
 pub(crate) const ARM_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long after accepting a device that missed the window can still place the
-/// cursor. Arrivals took 2 to 6 s on Linux and up to 9 s on macOS (#2358,
-/// #2546). Much later, the cursor would jump under a user who moved on.
+/// How long after acceptance the receiver still counts late arrivals. A late
+/// pointing device can place a deferred cursor during this window. Arrivals
+/// took 2 to 6 s on Linux and up to 9 s on macOS (#2358, #2546).
 pub(crate) const LATE_ARRIVAL: Duration = Duration::from_secs(15);
 /// The longest arrival window a sender honors from a peer's accept.
 pub(crate) const MAX_ARM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,7 +81,8 @@ struct PendingIncoming {
     devices: Vec<PendingDevice>,
     accepted_at: Instant,
     deadline: Instant,
-    entry_placed: bool,
+    pointing_arrived: bool,
+    prepositioned: bool,
 }
 
 #[derive(Debug)]
@@ -110,8 +110,8 @@ impl PendingIncoming {
             expected.arrived_after = Some(now.saturating_duration_since(self.accepted_at));
             // The kind of a device armed before the inventory listed it is
             // known only now.
-            if arrived.is_pointing() && !self.entry_placed {
-                self.entry_placed = true;
+            if arrived.is_pointing() && !self.pointing_arrived {
+                self.pointing_arrived = true;
                 entry = Some(self.entry.clone());
             }
         }
@@ -184,7 +184,7 @@ pub(crate) struct CompletedTransfer {
 /// What one presence update changed for the armed transfer.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Observation {
-    /// The first pointing device just arrived: place the cursor here.
+    /// The first pointing arrival commits the entry or triggers placement.
     pub(crate) entry: Option<proto::EntryPoint>,
     /// Every device arrived, so the transfer finished.
     pub(crate) completed: Option<CompletedTransfer>,
@@ -280,9 +280,18 @@ impl IncomingLedger {
             devices: matched,
             accepted_at: now,
             deadline: now + ARM_TIMEOUT,
-            entry_placed: false,
+            pointing_arrived: false,
+            prepositioned: false,
         });
         ArmDecision::Armed(accept(transfer_id, ARM_TIMEOUT))
+    }
+
+    /// Remember a confirmed early move even after the arrival deadline releases
+    /// the worker's rollback guard.
+    pub(crate) fn mark_prepositioned(&mut self) {
+        if let Watched::Armed(transfer) = &mut self.watched {
+            transfer.prepositioned = true;
+        }
     }
 
     /// When [`Self::expire`] is next due: when the armed transfer's window
@@ -300,7 +309,7 @@ impl IncomingLedger {
         let Watched::Armed(pending) = &self.watched else {
             return false;
         };
-        !pending.entry_placed
+        !pending.pointing_arrived
             && pending
                 .devices
                 .iter()
@@ -310,13 +319,15 @@ impl IncomingLedger {
     /// Record the devices that are here now. A device counts only until it is
     /// given up, also when [`Self::expire`] was not called in time.
     pub(crate) fn observe(&mut self, devices: &LocalDevices, now: Instant) -> Observation {
+        let preserve_cursor =
+            matches!(&self.watched, Watched::Late(transfer) if transfer.prepositioned);
         let transfer = match &mut self.watched {
             Watched::Armed(transfer) | Watched::Late(transfer) if now < transfer.given_up_at() => {
                 transfer
             }
             _ => return Observation::default(),
         };
-        let entry = transfer.observe(devices, now);
+        let entry = transfer.observe(devices, now).filter(|_| !preserve_cursor);
         if !transfer.all_arrived() {
             return Observation {
                 entry,
@@ -536,7 +547,7 @@ fn accept(transfer_id: u64, window: Duration) -> proto::HandoffAccept {
     }
 }
 
-fn reject(
+pub(super) fn reject(
     transfer_id: u64,
     reason: proto::HandoffRejectReason,
     detail: &str,

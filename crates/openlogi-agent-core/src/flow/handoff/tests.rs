@@ -184,6 +184,57 @@ fn a_mouse_that_misses_the_window_still_places_the_cursor() {
     assert!(ledger.deadline().is_none(), "nothing is left to watch for");
 }
 
+#[test]
+fn pointing_wait_uses_the_local_kind_or_an_unlisted_devices_category() {
+    let now = Instant::now();
+    let config = config(vec![
+        configured(KEYBOARD, Some(1)),
+        configured(MOUSE, Some(1)),
+    ]);
+    let devices = LocalDevices::join(
+        &config,
+        &[record(KEYBOARD, DeviceKind::Keyboard, 0x0b, false)],
+    );
+    for (unit, category, is_pointing) in [
+        (0x0b, proto::DeviceCategory::Mouse, false),
+        (0x0a, proto::DeviceCategory::Trackball, true),
+    ] {
+        let mut request = request(1, &[unit]);
+        request.devices[0].category = category.into();
+        let mut ledger = IncomingLedger::default();
+        let decision = ledger.arm(SENDER, &request, &devices, true, now);
+        assert!(matches!(decision, ArmDecision::Armed(_)), "{decision:?}");
+        assert_eq!(ledger.awaits_pointer(), is_pointing);
+    }
+}
+
+#[test]
+fn a_late_mouse_does_not_warp_a_prepositioned_cursor() {
+    let mut ledger = IncomingLedger::default();
+    let t0 = Instant::now();
+    arm(&mut ledger, 1, t0);
+    ledger.mark_prepositioned();
+    assert!(
+        ledger.awaits_pointer(),
+        "prepositioning does not confirm arrival"
+    );
+    let done = ledger.expire(t0 + ARM_TIMEOUT).expect("the window closed");
+    assert_eq!(outcome(&done), proto::HandoffOutcome::Timeout);
+    assert!(!ledger.awaits_pointer(), "the active wait has ended");
+
+    let late = ledger.observe(&devices(true, false), t0 + ms(9000));
+    assert!(
+        late.entry.is_none(),
+        "a late arrival must not warp a prepositioned cursor"
+    );
+    assert!(late.completed.is_none(), "the result was already sent");
+    ledger.observe(&devices(true, true), t0 + ms(9500));
+    assert!(
+        ledger.deadline().is_none(),
+        "both late arrivals were counted"
+    );
+}
+
 /// A late mouse no longer places the cursor once the user moved on: after
 /// [`LATE_ARRIVAL`], after a crossing that started here, or after another
 /// transfer, which brings its own entry point.
