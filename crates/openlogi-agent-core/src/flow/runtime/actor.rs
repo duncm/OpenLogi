@@ -27,7 +27,7 @@ use crate::flow::follow_up::{FollowUp, Validity};
 use crate::flow::handoff::{
     ArmDecision, CancelOutcome, CompletedTransfer, IncomingLedger, entry_point,
 };
-use crate::flow::pointer::{PointerSettings, PointerThread};
+use crate::flow::pointer::{PlacementPreparation, PointerSettings, PointerThread};
 use crate::observable::ObservableState;
 
 /// One configured peer as the actor sees it.
@@ -105,7 +105,7 @@ pub(super) struct Actor {
     events_tx: mpsc::Sender<Event>,
     crossings: mpsc::Receiver<EdgeCrossing>,
     /// False once the pointer thread has gone, which it does at once when
-    /// this session has no pointer probe (Wayland, or no display). Incoming
+    /// this session has no usable pointer backend. Incoming
     /// handoffs still work; only outgoing ones need a crossing.
     crossings_open: bool,
     pointer_ready: watch::Receiver<bool>,
@@ -182,7 +182,7 @@ impl Actor {
                 biased;
                 _ = self.stop.changed() => break,
                 event = self.events.recv() => match event {
-                    Some(event) => self.handle(event),
+                    Some(event) => self.handle(event).await,
                     None => break,
                 },
                 changed = self.inventory.changed() => {
@@ -230,11 +230,11 @@ impl Actor {
         }
     }
 
-    fn handle(&mut self, event: Event) {
+    async fn handle(&mut self, event: Event) {
         match event {
             Event::Link { peer, state } => self.link_changed(peer, state),
             Event::Connection { peer } => self.presence.connection_started(peer),
-            Event::Request { peer, rpc } => self.request(peer, rpc),
+            Event::Request { peer, rpc } => self.request(peer, rpc).await,
             Event::Notification { peer, envelope } => self.notification(peer, &envelope),
             Event::Sent {
                 transfer_id,
@@ -432,11 +432,11 @@ impl Actor {
         info!(transfer = transfer_id, ?report, "Flow handoff sent");
     }
 
-    fn request(&mut self, peer: PublicKey, rpc: IncomingRpc) {
+    async fn request(&mut self, peer: PublicKey, rpc: IncomingRpc) {
         let request = rpc.request();
         let encoded = if request.kind == FrameKind::HandoffRequest {
             match request.decode::<proto::HandoffRequest>(InboundRole::Request) {
-                Ok(request) => self.handoff_request(peer, &request),
+                Ok(request) => self.handoff_request(peer, &request).await,
                 Err(_) => error_envelope(proto::ErrorCode::Invalid, "malformed handoff request"),
             }
         } else {
@@ -463,7 +463,7 @@ impl Actor {
         });
     }
 
-    fn handoff_request(
+    async fn handoff_request(
         &mut self,
         peer: PublicKey,
         request: &proto::HandoffRequest,
@@ -478,6 +478,24 @@ impl Actor {
         );
         match &decision {
             ArmDecision::Armed(accept) => {
+                if self.ledger.awaits_pointer()
+                    && let Some(entry) = request.entry.as_option()
+                {
+                    match self.pointer.prepare(entry.clone()).await {
+                        PlacementPreparation::Prepositioned => self.ledger.mark_prepositioned(),
+                        PlacementPreparation::Deferred => {}
+                        PlacementPreparation::Rejected => {
+                            self.ledger.cancel(peer, accept.transfer_id);
+                            self.pointer.finish_placement(true);
+                            let reject = super::super::handoff::reject(
+                                accept.transfer_id,
+                                proto::HandoffRejectReason::NotReady,
+                                "entry cursor could not be prepared",
+                            );
+                            return message_envelope(FrameKind::HandoffReject, &reject);
+                        }
+                    }
+                }
                 self.arrivals = JoinSet::new();
                 for requested in &request.devices {
                     let Some(device) = self.presence.devices().find(requested) else {
@@ -528,6 +546,7 @@ impl Actor {
                 self.presence.peer_keeps(peer, cancel.transfer_id);
                 match self.ledger.cancel(peer, cancel.transfer_id) {
                     CancelOutcome::Disarmed => {
+                        self.pointer.finish_placement(true);
                         info!(transfer = cancel.transfer_id, "Flow handoff cancelled");
                     }
                     CancelOutcome::Ignored => {
@@ -608,6 +627,7 @@ impl Actor {
     }
 
     fn finish(&self, done: &CompletedTransfer) {
+        self.pointer.finish_placement(false);
         info!(
             transfer = done.result.transfer_id,
             outcome = ?done.result.outcome,

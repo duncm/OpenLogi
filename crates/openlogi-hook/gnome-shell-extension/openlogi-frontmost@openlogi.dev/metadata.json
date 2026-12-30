@@ -4,5 +4,5 @@
   "description": "Supports per-app OpenLogi profiles on GNOME Wayland, keeps the Actions Ring positioned and returns its keyboard focus, remembers the settings window placement, and supports Flow handoffs on unlocked desktops.",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
   "url": "https://github.com/AprilNEA/OpenLogi",
-  "version": 6
+  "version": 7
 }
